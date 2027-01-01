@@ -35,6 +35,7 @@ class DeskKeyService : AccessibilityService() {
         labelLocale = resources.configuration.locales.toLanguageTags()
         DeskState.ensureDefaults(this)
         prefs.edit().putBoolean("recording", false).apply()
+        running = this
         DeskState.connected.value = true
         report("桌面快捷键服务已连接", false)
         showNotification()
@@ -88,13 +89,12 @@ class DeskKeyService : AccessibilityService() {
 
     private val modifiersDown = mutableMapOf<Pair<Int, Int>, RouteState.Snapshot>()
 
-    private fun yieldShortcut(): Boolean {
+    private fun yieldShortcut(shortcut: Int): Boolean {
         if (!prefs.getBoolean("cooperate", true)) return false
         val current = RouteService.route.snapshot
-        if (current.mode >= 0) return current.remote
-        if (!prefs.getBoolean("legacy", true) || foregroundPackage() != RouteService.RDP) return false
-        return runCatching { packageManager.getPackageInfo(RouteService.RDP, 0).longVersionCode < 21 }
-            .getOrDefault(true)
+        if (current.mode >= 0) return current.blocks(shortcut)
+        // During binding/rebinding there is no owner yet, even on newer RDP builds.
+        return prefs.getBoolean("legacy", true) && foregroundPackage() == RouteService.RDP
     }
 
     override fun onKeyEvent(event: KeyEvent): Boolean {
@@ -134,8 +134,9 @@ class DeskKeyService : AccessibilityService() {
             prefs.getBoolean(if (it == WindowActions.CLOSE) "close_enabled" else "minimize_enabled", true) && WindowBridge.canPerform(it)
         }
         if (!screenshot && index == null && !desktop && windowAction == null) return false
+        val shortcut = (modifiers shl 16) or event.keyCode
         // An incomplete chord cannot start a new local action after a handover.
-        if (event.repeatCount != 0 || yieldShortcut() || prefs.getBoolean("cooperate", true) && modifiersDown.any {
+        if (event.repeatCount != 0 || yieldShortcut(shortcut) || prefs.getBoolean("cooperate", true) && modifiersDown.any {
                 it.key.first == event.deviceId && it.value !== RouteService.route.snapshot
             }) return false
         // Ordinary typing never queries system settings or accessibility windows.
@@ -144,14 +145,14 @@ class DeskKeyService : AccessibilityService() {
         val slot = index
         val icons = if (!screenshot && slot != null) findIcons() else emptyList()
         if (!screenshot && slot != null && icons.getOrNull(slot) == null) return false
-        if (!screenshot && getSystemService(android.app.KeyguardManager::class.java).isKeyguardLocked) return false
+        if (getSystemService(android.app.KeyguardManager::class.java).isKeyguardLocked) return false
         held += id
         if (event.isMetaPressed) metaReleaseGuard.chord(event.deviceId)
         log("shortcut key=${event.keyCode} modifiers=$modifiers device=${event.deviceId}")
         if (screenshot) requestSystemScreenshot()
-        else if (windowAction != null) WindowBridge.perform(windowAction)
+        else if (windowAction != null) WindowBridge.perform(windowAction, shortcut = shortcut)
         else if (desktop) toggleDesktop()
-        else clickTaskbarIcon(icons, index!!)
+        else clickTaskbarIcon(icons, index!!, shortcut)
         return true
     }
 
@@ -162,7 +163,7 @@ class DeskKeyService : AccessibilityService() {
         return findIcons().getOrNull(index)?.takeIf { TaskbarRules.appLabel(it.label) == label }
     }
 
-    private fun clickTaskbarIcon(icons: List<Icon>, index: Int) {
+    private fun clickTaskbarIcon(icons: List<Icon>, index: Int, shortcut: Int) {
         val icon = icons.getOrNull(index) ?: return
         if (!prefs.getBoolean("minimize_enabled", true) || !WindowBridge.canPerform(WindowActions.MINIMIZE)) {
             clickIcon(icon)
@@ -172,12 +173,12 @@ class DeskKeyService : AccessibilityService() {
         val requestedAt = android.os.SystemClock.elapsedRealtime()
         val route = RouteService.route.snapshot
         appLabels?.resolve(label) { target ->
-            if (route !== RouteService.route.snapshot || yieldShortcut()) return@resolve
+            if (route !== RouteService.route.snapshot || yieldShortcut(shortcut)) return@resolve
             val fresh = freshTaskbarIcon(index, label, requestedAt) ?: return@resolve
             log("taskbar slot=${index + 1} label=$label package=$target")
             if (target != null && prefs.getBoolean("minimize_enabled", true) && WindowBridge.canPerform(WindowActions.MINIMIZE)) {
-                WindowBridge.perform(WindowActions.TOGGLE_TASKBAR, target, requestedAt) {
-                    if (route === RouteService.route.snapshot && !yieldShortcut())
+                WindowBridge.perform(WindowActions.TOGGLE_TASKBAR, target, requestedAt, shortcut) {
+                    if (route === RouteService.route.snapshot && !yieldShortcut(shortcut))
                         freshTaskbarIcon(index, label, requestedAt)?.let(::clickIcon)
                 }
             } else clickIcon(fresh)
@@ -249,12 +250,22 @@ class DeskKeyService : AccessibilityService() {
         else report("系统暂未接受全屏截图请求，请检查无障碍权限")
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // Removing the settings task ends recording only. Keep key-up ownership intact.
+        prefs.edit().putBoolean("recording", false).apply()
+        if (running === this) showNotification()
+        super.onTaskRemoved(rootIntent)
+    }
+
     private fun showNotification() {
         val manager = getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(NotificationChannel("desk_keys", "桌面快捷键状态", NotificationManager.IMPORTANCE_LOW))
-        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val notification = Notification.Builder(this, "desk_keys").setSmallIcon(R.drawable.ic_keys)
-            .setContentTitle("OuseDeskKeys 已运行").setContentText("Meta＋数字切换应用 · 自定义全屏截图")
+            .setContentTitle("OuseDeskKeys · 后台运行中").setContentText("桌面快捷键已启用，点按管理服务")
+            .setOnlyAlertOnce(true).setShowWhen(false)
+            .addAction(Notification.Action.Builder(null, "无障碍设置", PendingIntent.getActivity(this, 1,
+                Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS), PendingIntent.FLAG_IMMUTABLE)).build())
             .setContentIntent(open).setOngoing(true).build()
         try { manager.notify(1, notification) } catch (_: SecurityException) { }
     }
@@ -291,11 +302,17 @@ class DeskKeyService : AccessibilityService() {
         appLabels = null
         held.clear(); modifiersDown.clear()
         metaReleaseGuard.clear()
-        DeskState.connected.value = false
-        getSystemService(NotificationManager::class.java).cancel(1)
+        if (running === this) {
+            running = null
+            DeskState.connected.value = false
+            getSystemService(NotificationManager::class.java).cancel(1)
+        }
         super.onDestroy()
     }
     companion object {
+        private var running: DeskKeyService? = null
+        fun refreshNotification() { running?.showNotification() }
+
         fun modifiers(event: KeyEvent): Int = (if (event.isMetaPressed) ShortcutRules.META else 0) or
             (if (event.isShiftPressed) ShortcutRules.SHIFT else 0) or (if (event.isCtrlPressed) ShortcutRules.CTRL else 0) or
             (if (event.isAltPressed) ShortcutRules.ALT else 0)

@@ -17,7 +17,11 @@ class RouteService : Service() {
 
     private var death: IBinder.DeathRecipient? = null
     private val endpoint = object : IKeyRoute.Stub() {
-        override fun setRoute(owner: IBinder, mode: Int, displayId: Int): Boolean {
+        override fun setRoute(owner: IBinder, mode: Int, displayId: Int) =
+            configure(owner, mode, displayId, intArrayOf())
+
+        override fun configure(owner: IBinder, mode: Int, displayId: Int, localShortcuts: IntArray): Boolean {
+            if (localShortcuts.size > 128) return false
             val uid = Binder.getCallingUid()
             if (packageManager.checkSignatures(uid, applicationInfo.uid) != PackageManager.SIGNATURE_MATCH ||
                 packageManager.getPackagesForUid(uid)?.contains(RDP) != true || mode !in -1..2) return false
@@ -32,7 +36,7 @@ class RouteService : Service() {
                     route.owner?.let { release(it) }
                     death = recipient
                 }
-                route.update(owner, mode, displayId)
+                route.update(owner, mode, displayId, localShortcuts.toSet())
                 status.value = when (mode) {
                     1 -> "远程键盘接管中"
                     2 -> "正在检测远程按键"

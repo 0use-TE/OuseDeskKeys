@@ -6,7 +6,7 @@ plugins {
 android {
     namespace = "io.github.ouse.deskkeys"
     compileSdk = 36
-    defaultConfig { applicationId = "io.github.ouse.deskkeys"; minSdk = 30; targetSdk = 36; versionCode = 12; versionName = "0.1.11" }
+    defaultConfig { applicationId = "io.github.ouse.deskkeys"; minSdk = 30; targetSdk = 36; versionCode = 13; versionName = "0.1.12" }
     testOptions {
         unitTests.all { it.jvmArgs("--add-exports=java.base/jdk.internal.access=ALL-UNNAMED") }
     }

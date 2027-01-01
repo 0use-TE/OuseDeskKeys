@@ -225,7 +225,7 @@ object WindowBridge {
     }
 
     fun perform(action: Int, targetPackage: String? = null, requestedAt: Long = SystemClock.elapsedRealtime(),
-                onNotFocused: (() -> Unit)? = null) {
+                shortcut: Int = 0, onNotFocused: (() -> Unit)? = null) {
         if (!canPerform(action) || !WindowActions.freshRequest(requestedAt, SystemClock.elapsedRealtime())) return
         val service = remote ?: return
         val route = RouteService.route.snapshot
@@ -239,7 +239,7 @@ object WindowBridge {
                 if (!session.accepts(operation.generation) || !optedIn()) return@rpc
                 if (!permitted()) { lost = true; "Shizuku 已断开或授权已撤销" }
                 else if (DeskState.prefs(context).getBoolean("cooperate", true) &&
-                    (route.remote || route !== RouteService.route.snapshot)) ""
+                    (route.blocks(shortcut) || route !== RouteService.route.snapshot)) ""
                 else service.performWindow(action, targetPackage, requestedAt)
             } catch (_: Exception) { lost = true; "Shizuku 通信失败，请重新连接" }
             main.post {

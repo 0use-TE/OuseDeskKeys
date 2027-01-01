@@ -28,7 +28,7 @@ import androidx.compose.ui.unit.sp
 class MainActivity : ComponentActivity() {
     private var recording by mutableStateOf(false)
     private var shortcutName by mutableStateOf("")
-    private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted -> if (granted) DeskKeyService.refreshNotification() }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         DeskState.ensureDefaults(this)
@@ -68,6 +68,20 @@ class MainActivity : ComponentActivity() {
                                 Text("设置 ›", fontSize = 20.sp)
                             }
                         }
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            if (DeskState.connected.value) {
+                                Button(onClick = { finishAndRemoveTask() }, modifier = Modifier.fillMaxWidth()) {
+                                    Text("关闭界面，后台继续运行")
+                                }
+                                Text("从最近任务划掉设置页也可继续使用。要停止快捷键，请在无障碍设置中关闭服务。")
+                            } else {
+                                Text("请先启用无障碍服务，连接后无需保持设置页打开。")
+                            }
+                            TextButton(onClick = {
+                                startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                    android.net.Uri.parse("package:" + packageName)))
+                            }) { Text("应用详情 · 检查后台和电池限制") }
+                        }
                         val settings = DeskState.prefs(this@MainActivity)
                         var cooperate by remember { mutableStateOf(settings.getBoolean("cooperate", true)) }
                         var legacy by remember { mutableStateOf(settings.getBoolean("legacy", true)) }
@@ -85,7 +99,7 @@ class MainActivity : ComponentActivity() {
                             option("OuseRDP 自动协同", cooperate, "cooperate") { cooperate = it }
                             if (cooperate) {
                                 Text(RouteService.status.value, color = MaterialTheme.colorScheme.primary)
-                                option("旧版 RDP 在前台时暂停快捷键", legacy, "legacy") { legacy = it }
+                                option("RDP 在前台但协同未就绪时暂停快捷键", legacy, "legacy") { legacy = it }
                             }
                             option("每天自动检查 GitHub 正式版", auto, "ouseAutoUpdate") { auto = it }
                             TextButton(onClick = { updates.check(true) }) {
@@ -136,7 +150,7 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                         TextButton(onClick = { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }, modifier = Modifier.align(Alignment.CenterHorizontally)) {
-                            Text("后台运行设置", fontSize = 20.sp)
+                            Text("系统电池优化设置", fontSize = 20.sp)
                         }
                     }
                     }
@@ -189,5 +203,6 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         WindowBridge.refresh()
+        DeskKeyService.refreshNotification()
     }
 }

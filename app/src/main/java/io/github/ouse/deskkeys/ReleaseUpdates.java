@@ -35,7 +35,40 @@ final class ReleaseUpdates implements DefaultLifecycleObserver {
     private final SharedPreferences prefs;
     private final boolean automatic;
     private final ActivityResultLauncher<Intent> permission;
+    private static final String FAILURES = "updateFailures", SKIP = "ignoredRelease";
+    private final android.os.Handler handler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable retry = () -> schedule(false);
+    private android.net.ConnectivityManager.NetworkCallback listener;
     private boolean resumed, busy;
+
+    private void schedule(boolean reconnected) {
+        handler.removeCallbacks(retry);
+        if (!automatic || !resumed || busy || destroyed || !prefs.getBoolean("ouseAutoUpdate", true)) return;
+        int failures = prefs.getInt(FAILURES, 0);
+        long wait = UpdatePolicy.remaining(System.currentTimeMillis(), prefs.getLong(LAST, 0), failures);
+        if (wait == 0 || (reconnected && failures > 0 && wait + 30000 < UpdatePolicy.delay(failures))) check(false);
+        else handler.postDelayed(retry, wait);
+    }
+
+    private void watchNetwork(boolean start) {
+        if (!automatic || Build.VERSION.SDK_INT < 24) return;
+        var cm = (android.net.ConnectivityManager) activity.getSystemService("connectivity");
+        if (cm == null) return;
+        try {
+            if (start && listener == null) {
+                listener = new android.net.ConnectivityManager.NetworkCallback() {
+                    @Override public void onAvailable(android.net.Network network) {
+                        handler.post(() -> { if (listener == this) schedule(true); });
+                    }
+                };
+                cm.registerDefaultNetworkCallback(listener);
+            } else if (!start && listener != null) {
+                var old = listener;
+                listener = null;
+                cm.unregisterNetworkCallback(old);
+            }
+        } catch (RuntimeException denied) { listener = null; }
+    }
     private volatile boolean destroyed, cancelled;
     private Runnable pending;
     private AlertDialog dialog;
@@ -72,13 +105,16 @@ final class ReleaseUpdates implements DefaultLifecycleObserver {
             Runnable action = pending;
             pending = null;
             action.run();
-        } else if (automatic && prefs.getBoolean("ouseAutoUpdate", true)) {
-            long age = System.currentTimeMillis() - prefs.getLong(LAST, 0);
-            if (age < 0 || age >= 86400000L) check(false);
         }
+        watchNetwork(true);
+        schedule(false);
     }
 
-    @Override public void onPause(LifecycleOwner owner) { resumed = false; }
+    @Override public void onPause(LifecycleOwner owner) {
+        resumed = false;
+        handler.removeCallbacks(retry);
+        watchNetwork(false);
+    }
 
     @Override public void onDestroy(LifecycleOwner owner) {
         destroyed = true;
@@ -98,21 +134,26 @@ final class ReleaseUpdates implements DefaultLifecycleObserver {
         if (busy || (dialog != null && dialog.isShowing())) return;
         busy = true;
         if (manual) toast("正在检查 GitHub 正式版…");
-        else prefs.edit().putLong(LAST, System.currentTimeMillis()).apply();
+        handler.removeCallbacks(retry);
         NETWORK.execute(() -> {
             try {
                 ByteArrayOutputStream output = new ByteArrayOutputStream();
                 fetch(GitHubRelease.API, output, 1024 * 1024, null);
                 GitHubRelease release = GitHubRelease.parse(output.toString("UTF-8"), version, Build.SUPPORTED_ABIS);
+                prefs.edit().putLong(LAST, System.currentTimeMillis()).remove(FAILURES).apply();
                 deliver(() -> {
                     busy = false;
+                    schedule(false);
                     if (!manual && !prefs.getBoolean("ouseAutoUpdate", true)) return;
-                    if (release != null) offer(release);
+                    if (release != null && (manual || !release.version.equals(prefs.getString(SKIP, "")))) offer(release);
                     else if (manual) toast("当前已是最新正式版");
                 });
             } catch (Exception failure) {
+                prefs.edit().putLong(LAST, System.currentTimeMillis())
+                        .putInt(FAILURES, Math.min(10, prefs.getInt(FAILURES, 0) + 1)).apply();
                 deliver(() -> {
                     busy = false;
+                    schedule(false);
                     if (manual) error("无法检查更新，请检查网络或查看 GitHub 发布页。");
                 });
             }
@@ -126,6 +167,7 @@ final class ReleaseUpdates implements DefaultLifecycleObserver {
                 .setMessage("当前版本 " + version + " · 下载约 " + ((release.bytes + 1048575) / 1048576)
                         + " MB\n安装后请检查桌面快捷键服务是否已连接。\n\n" + notes)
                 .setNegativeButton("稍后", null)
+                .setNeutralButton("跳过此版", (d, w) -> prefs.edit().putString(SKIP, release.version).apply())
                 .setPositiveButton("下载更新", (d, which) -> download(release)).show();
     }
 
@@ -138,15 +180,22 @@ final class ReleaseUpdates implements DefaultLifecycleObserver {
         NETWORK.execute(() -> {
             File directory = new File(activity.getCacheDir(), "updates");
             File file = new File(directory, release.version + ".apk");
-            File partial = new File(directory, "download.tmp.apk");
+            File partial = new File(directory, release.digest + ".part");
             try {
                 if (!directory.isDirectory() && !directory.mkdirs()) throw new IOException();
+                File[] stale = directory.listFiles((dir, name) -> name.endsWith(".part"));
+                if (stale != null) for (File old : stale) if (!old.equals(partial)) old.delete();
                 MessageDigest hash = MessageDigest.getInstance("SHA-256");
-                try (FileOutputStream out = new FileOutputStream(partial)) {
-                    fetch(release.url, out, release.bytes, hash);
+                if (partial.length() != release.bytes) fetch(release.url, null, release.bytes, partial);
+                if (partial.length() != release.bytes) throw new IOException("Incomplete download");
+                try (InputStream in = new FileInputStream(partial)) {
+                    byte[] buf = new byte[65536];
+                    for (int n; (n = in.read(buf)) != -1;) hash.update(buf, 0, n);
                 }
-                if (partial.length() != release.bytes || !matches(hash.digest(), release.digest))
+                if (!matches(hash.digest(), release.digest)) {
+                    partial.delete();
                     throw new IOException("Digest mismatch");
+                }
                 PackageManager pm = activity.getPackageManager();
                 PackageInfo installed = pm.getPackageInfo(activity.getPackageName(), PackageManager.GET_SIGNATURES);
                 PackageInfo apk = pm.getPackageArchiveInfo(partial.getPath(), PackageManager.GET_SIGNATURES);
@@ -160,7 +209,7 @@ final class ReleaseUpdates implements DefaultLifecycleObserver {
                     install();
                 });
             } catch (Exception failure) {
-                partial.delete();
+                if (failure instanceof SecurityException || partial.length() > release.bytes) partial.delete();
                 deliver(() -> {
                     busy = false;
                     dialog.dismiss();
@@ -186,23 +235,31 @@ final class ReleaseUpdates implements DefaultLifecycleObserver {
         return true;
     }
 
-    private void fetch(String url, OutputStream out, long limit, MessageDigest hash) throws IOException {
+    private void fetch(String url, OutputStream out, long limit, File partial) throws IOException {
         HttpURLConnection connection = (HttpURLConnection) new URL(url).openConnection();
         connection.setConnectTimeout(12000);
         connection.setReadTimeout(20000);
         connection.setRequestProperty("User-Agent", "OuseDeskKeys/" + version);
+        long offset = partial == null || partial.length() >= limit ? 0 : partial.length();
+        if (offset > 0) connection.setRequestProperty("Range", "bytes=" + offset + "-");
+        connection.setRequestProperty("Accept-Encoding", "identity");
         connection.setUseCaches(false);
         try {
-            if (connection.getResponseCode() != 200) throw new IOException("HTTP failure");
-            try (InputStream stream = connection.getInputStream()) {
+            int status = connection.getResponseCode();
+            boolean append = UpdatePolicy.resume(status, connection.getHeaderField("Content-Range"), offset, limit);
+            if (!append && status != 200) {
+                if (offset > 0 && (status == 416 || status == 206)) partial.delete();
+                throw new IOException("HTTP " + status);
+            }
+            try (InputStream stream = connection.getInputStream();
+                 OutputStream target = partial == null ? out : new FileOutputStream(partial, append)) {
                 byte[] buffer = new byte[65536];
-                long total = 0, lastPercent = -1;
+                long total = append ? offset : 0, lastPercent = -1;
                 for (int n; (n = stream.read(buffer)) != -1;) {
                     total += n;
-                    if (destroyed || (hash != null && cancelled) || total > limit) throw new IOException();
-                    out.write(buffer, 0, n);
-                    if (hash == null) continue;
-                    hash.update(buffer, 0, n);
+                    if (destroyed || (partial != null && cancelled) || total > limit) throw new IOException();
+                    target.write(buffer, 0, n);
+                    if (partial == null) continue;
                     long percent = total * 100 / limit;
                     if (percent != lastPercent) {
                         lastPercent = percent;
