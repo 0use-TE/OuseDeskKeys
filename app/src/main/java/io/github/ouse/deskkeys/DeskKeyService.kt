@@ -86,13 +86,28 @@ class DeskKeyService : AccessibilityService() {
             .sortedWith(compareBy<Icon> { it.bounds.centerX() }.thenBy { it.bounds.centerY() })
     }
 
+    private val modifiersDown = mutableMapOf<Pair<Int, Int>, RouteState.Snapshot>()
+
+    private fun yieldShortcut(): Boolean {
+        if (!prefs.getBoolean("cooperate", true)) return false
+        val current = RouteService.route.snapshot
+        if (current.mode >= 0) return current.remote
+        if (!prefs.getBoolean("legacy", true) || foregroundPackage() != RouteService.RDP) return false
+        return runCatching { packageManager.getPackageInfo(RouteService.RDP, 0).longVersionCode < 21 }
+            .getOrDefault(true)
+    }
+
     override fun onKeyEvent(event: KeyEvent): Boolean {
         if (prefs.getBoolean("recording", false)) {
-            held.clear()
+            held.clear(); modifiersDown.clear()
             metaReleaseGuard.clear()
             return false
         }
         val id = event.deviceId to event.keyCode
+        if (KeyEvent.isModifierKey(event.keyCode)) {
+            if (event.action == KeyEvent.ACTION_UP) modifiersDown.remove(id)
+            else if (event.repeatCount == 0) modifiersDown[id] = RouteService.route.snapshot
+        }
         if (event.keyCode == KeyEvent.KEYCODE_META_LEFT || event.keyCode == KeyEvent.KEYCODE_META_RIGHT) {
             if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) metaReleaseGuard.down(event.deviceId, event.keyCode)
             if (event.action == KeyEvent.ACTION_UP) return metaReleaseGuard.up(event.deviceId, event.keyCode)
@@ -100,7 +115,10 @@ class DeskKeyService : AccessibilityService() {
         }
         if (event.action == KeyEvent.ACTION_UP) return held.remove(id)
         if (event.action != KeyEvent.ACTION_DOWN) return false
-        if (id in held) return true
+        if (id in held) {
+            if (event.repeatCount != 0) return true
+            held.remove(id) // Lost key-up after a keyboard disconnect.
+        }
         val modifiers = modifiers(event)
         val screenshot = prefs.getBoolean("screenshot_enabled", true) && ShortcutRules.matches(event.keyCode, modifiers,
             prefs.getInt("screenshot_key", KeyEvent.KEYCODE_A), prefs.getInt("screenshot_modifiers", ShortcutRules.CTRL or ShortcutRules.ALT))
@@ -116,6 +134,10 @@ class DeskKeyService : AccessibilityService() {
             prefs.getBoolean(if (it == WindowActions.CLOSE) "close_enabled" else "minimize_enabled", true) && WindowBridge.canPerform(it)
         }
         if (!screenshot && index == null && !desktop && windowAction == null) return false
+        // An incomplete chord cannot start a new local action after a handover.
+        if (event.repeatCount != 0 || yieldShortcut() || prefs.getBoolean("cooperate", true) && modifiersDown.any {
+                it.key.first == event.deviceId && it.value !== RouteService.route.snapshot
+            }) return false
         // Ordinary typing never queries system settings or accessibility windows.
         if (!screenshot && !isWorkstationMode()) return false
         // An unavailable taskbar must neither show a toast nor consume another service's shortcut.
@@ -125,7 +147,6 @@ class DeskKeyService : AccessibilityService() {
         if (!screenshot && getSystemService(android.app.KeyguardManager::class.java).isKeyguardLocked) return false
         held += id
         if (event.isMetaPressed) metaReleaseGuard.chord(event.deviceId)
-        if (event.repeatCount != 0) return true
         log("shortcut key=${event.keyCode} modifiers=$modifiers device=${event.deviceId}")
         if (screenshot) requestSystemScreenshot()
         else if (windowAction != null) WindowBridge.perform(windowAction)
@@ -149,12 +170,15 @@ class DeskKeyService : AccessibilityService() {
         }
         val label = TaskbarRules.appLabel(icon.label)
         val requestedAt = android.os.SystemClock.elapsedRealtime()
+        val route = RouteService.route.snapshot
         appLabels?.resolve(label) { target ->
+            if (route !== RouteService.route.snapshot || yieldShortcut()) return@resolve
             val fresh = freshTaskbarIcon(index, label, requestedAt) ?: return@resolve
             log("taskbar slot=${index + 1} label=$label package=$target")
             if (target != null && prefs.getBoolean("minimize_enabled", true) && WindowBridge.canPerform(WindowActions.MINIMIZE)) {
                 WindowBridge.perform(WindowActions.TOGGLE_TASKBAR, target, requestedAt) {
-                    freshTaskbarIcon(index, label, requestedAt)?.let(::clickIcon)
+                    if (route === RouteService.route.snapshot && !yieldShortcut())
+                        freshTaskbarIcon(index, label, requestedAt)?.let(::clickIcon)
                 }
             } else clickIcon(fresh)
         }
@@ -261,11 +285,11 @@ class DeskKeyService : AccessibilityService() {
                 (title.contains("Taskbar", ignoreCase = true) || title.contains("任务栏"))) tree(root)
         }
     }
-    override fun onInterrupt() { held.clear(); metaReleaseGuard.clear() }
+    override fun onInterrupt() { held.clear(); modifiersDown.clear(); metaReleaseGuard.clear() }
     override fun onDestroy() {
         appLabels?.close()
         appLabels = null
-        held.clear()
+        held.clear(); modifiersDown.clear()
         metaReleaseGuard.clear()
         DeskState.connected.value = false
         getSystemService(NotificationManager::class.java).cancel(1)

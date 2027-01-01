@@ -228,6 +228,7 @@ object WindowBridge {
                 onNotFocused: (() -> Unit)? = null) {
         if (!canPerform(action) || !WindowActions.freshRequest(requestedAt, SystemClock.elapsedRealtime())) return
         val service = remote ?: return
+        val route = RouteService.route.snapshot
         val operation = session.begin() ?: return
         operationTimeout = Runnable {
             if (session.finish(operation)) clear("窗口操作超时，已断开旧服务，请重新连接 Shizuku")
@@ -237,6 +238,8 @@ object WindowBridge {
             val result = try {
                 if (!session.accepts(operation.generation) || !optedIn()) return@rpc
                 if (!permitted()) { lost = true; "Shizuku 已断开或授权已撤销" }
+                else if (DeskState.prefs(context).getBoolean("cooperate", true) &&
+                    (route.remote || route !== RouteService.route.snapshot)) ""
                 else service.performWindow(action, targetPackage, requestedAt)
             } catch (_: Exception) { lost = true; "Shizuku 通信失败，请重新连接" }
             main.post {

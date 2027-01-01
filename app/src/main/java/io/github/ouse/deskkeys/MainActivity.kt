@@ -35,6 +35,7 @@ class MainActivity : ComponentActivity() {
         WindowBridge.initialize(this)
         updateShortcutName()
         if (Build.VERSION.SDK_INT >= 33) notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        val updates = ReleaseUpdates(this, true)
         setContent {
             BackHandler(enabled = recording) {
                 recording = false
@@ -65,6 +66,30 @@ class MainActivity : ComponentActivity() {
                                 Text(if (DeskState.connected.value) "●  正在运行" else "○  尚未启用", fontSize = 22.sp,
                                     color = MaterialTheme.colorScheme.primary, modifier = Modifier.weight(1f))
                                 Text("设置 ›", fontSize = 20.sp)
+                            }
+                        }
+                        val settings = DeskState.prefs(this@MainActivity)
+                        var cooperate by remember { mutableStateOf(settings.getBoolean("cooperate", true)) }
+                        var legacy by remember { mutableStateOf(settings.getBoolean("legacy", true)) }
+                        var auto by remember { mutableStateOf(settings.getBoolean("ouseAutoUpdate", true)) }
+                        @Composable fun option(title: String, value: Boolean, key: String, change: (Boolean) -> Unit) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(title, modifier = Modifier.weight(1f), fontSize = 18.sp)
+                                Switch(value, {
+                                    change(it)
+                                    settings.edit().putBoolean(key, it).apply()
+                                })
+                            }
+                        }
+                        Column {
+                            option("OuseRDP 自动协同", cooperate, "cooperate") { cooperate = it }
+                            if (cooperate) {
+                                Text(RouteService.status.value, color = MaterialTheme.colorScheme.primary)
+                                option("旧版 RDP 在前台时暂停快捷键", legacy, "legacy") { legacy = it }
+                            }
+                            option("每天自动检查 GitHub 正式版", auto, "ouseAutoUpdate") { auto = it }
+                            TextButton(onClick = { updates.check(true) }) {
+                                Text("检查更新 · v" + ReleaseUpdates.installedVersion(this@MainActivity))
                             }
                         }
                         Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface), shape = MaterialTheme.shapes.large) {

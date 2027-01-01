@@ -6,7 +6,10 @@ plugins {
 android {
     namespace = "io.github.ouse.deskkeys"
     compileSdk = 36
-    defaultConfig { applicationId = "io.github.ouse.deskkeys"; minSdk = 30; targetSdk = 36; versionCode = 11; versionName = "0.1.10" }
+    defaultConfig { applicationId = "io.github.ouse.deskkeys"; minSdk = 30; targetSdk = 36; versionCode = 12; versionName = "0.1.11" }
+    testOptions {
+        unitTests.all { it.jvmArgs("--add-exports=java.base/jdk.internal.access=ALL-UNNAMED") }
+    }
     buildFeatures { compose = true; aidl = true }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_21; targetCompatibility = JavaVersion.VERSION_21 }
 }
@@ -18,5 +21,6 @@ dependencies {
     implementation("androidx.compose.ui:ui:1.6.8")
     implementation("androidx.compose.foundation:foundation:1.6.8")
     implementation("androidx.compose.material3:material3:1.2.1")
+    testImplementation("org.robolectric:robolectric:4.17")
     testImplementation("junit:junit:4.13.2")
 }
